@@ -1,0 +1,966 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Prism Pulse - Free HTML5 Game</title>
+  <meta name="description" content="Play Prism Pulse - Swipe to change prism directions as the pulse tempo quickens over time.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#0a0a1a">
+  <link rel="canonical" href="https://balinti.github.io/prism-pulse/">
+
+  <!-- Open Graph -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Prism Pulse - Free HTML5 Game">
+  <meta property="og:description" content="Play Prism Pulse - Swipe to change prism directions as the pulse tempo quickens over time.">
+  <meta property="og:url" content="https://balinti.github.io/prism-pulse/">
+  <meta property="og:image" content="https://balinti.github.io/prism-pulse/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+
+  <!-- Twitter Card -->
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Prism Pulse - Free HTML5 Game">
+  <meta name="twitter:description" content="Play Prism Pulse - Swipe to change prism directions as the pulse tempo quickens over time.">
+  <meta name="twitter:image" content="https://balinti.github.io/prism-pulse/og.jpg">
+
+  <!-- AdSense -->
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%;
+      background: #0a0a1a;
+      display: flex; flex-direction: column;
+      align-items: center; justify-content: flex-start;
+      overflow-x: hidden;
+      font-family: 'Segoe UI', system-ui, sans-serif;
+      color: #e0e0ff;
+    }
+    #game-wrap {
+      width: 100%;
+      max-width: 420px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    #canvas {
+      display: block;
+      width: 100%;
+      max-width: 420px;
+      height: auto;
+      aspect-ratio: 420 / 620;
+      touch-action: manipulation;
+      cursor: pointer;
+    }
+    #how-to-play {
+      width: 100%;
+      max-width: 420px;
+      padding: 10px 16px 16px;
+      font-size: 12px;
+      line-height: 1.6;
+      color: #8888aa;
+      background: #0d0d22;
+      border-top: 1px solid #1a1a3a;
+    }
+    #how-to-play h2 {
+      font-size: 13px;
+      color: #aaaacc;
+      margin-bottom: 4px;
+    }
+    #how-to-play ul {
+      padding-left: 16px;
+    }
+    #beat-banner {
+      display: none;
+      position: fixed;
+      top: 8px; left: 50%;
+      transform: translateX(-50%);
+      background: linear-gradient(135deg, #ff6600, #ff00aa);
+      color: #fff;
+      font-size: 13px;
+      font-weight: bold;
+      padding: 6px 16px;
+      border-radius: 20px;
+      z-index: 100;
+      white-space: nowrap;
+      box-shadow: 0 2px 12px rgba(255,100,0,0.5);
+    }
+  </style>
+</head>
+<body>
+<div id="beat-banner"></div>
+<div id="game-wrap">
+  <canvas id="canvas"></canvas>
+  <div id="how-to-play">
+    <h2>How to Play</h2>
+    <ul>
+      <li>A pulse travels around 6 gates in a ring.</li>
+      <li>Tap (or press Space/Enter) to flip the <strong>next gate</strong> before the pulse arrives.</li>
+      <li>The gate color must match the pulse color when it arrives — or it's game over.</li>
+      <li>Build combos for multipliers. Every 10 points triggers <strong>Fever Mode</strong> (2× score).</li>
+      <li>Difficulty increases over time — stay sharp!</li>
+    </ul>
+  </div>
+</div>
+
+<script>
+// ============================================================
+// CONSTANTS
+// ============================================================
+const GAME_W = 420, GAME_H = 620;
+const NUM_GATES = 6;
+const RING_R_FRAC = 0.32;          // ring radius as fraction of min(W,H)
+const GATE_R = 14;                  // gate circle radius (logical px)
+const PULSE_R = 8;
+const TRAIL_LEN = 8;
+const MAX_DPR = 2.5;
+const BASE_SPEED = 0.018;           // fraction of ring per frame (~60fps)
+const SPEED_CAP = 0.048;
+const FEVER_DURATION = 2000;        // ms
+const SLOWMO_DURATION = 400;        // ms on miss
+const SHAKE_DECAY = 0.85;
+const SHARE_URL_BASE = 'https://balinti.github.io/prism-pulse/';
+
+// Gate states: 0 = A (warm), 1 = B (cool)
+// Hue per state
+const STATE_HUES = [30, 200];       // orange, cyan
+
+// ============================================================
+// HELPERS
+// ============================================================
+function hsl(h, s, l, a = 1) {
+  return `hsla(${h},${s}%,${l}%,${a})`;
+}
+function lerp(a, b, t) { return a + (b - a) * t; }
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+function today() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
+function gateAngle(i) {
+  return (i / NUM_GATES) * Math.PI * 2 - Math.PI / 2; // start at top
+}
+
+// ============================================================
+// CANVAS SETUP
+// ============================================================
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+let dpr = 1, cw = 0, ch = 0, ringR = 0, cx = 0, cy = 0;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+  const rect = canvas.getBoundingClientRect();
+  cw = rect.width;
+  ch = rect.height;
+  canvas.width = Math.round(cw * dpr);
+  canvas.height = Math.round(ch * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ringR = Math.min(cw, ch) * RING_R_FRAC;
+  cx = cw / 2;
+  cy = ch * 0.45;
+}
+
+window.addEventListener('resize', () => { resize(); });
+resize();
+
+// ============================================================
+// GAME STATE
+// ============================================================
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score = 0;
+let bestScore = 0;
+let dailyBest = 0;
+let dailyKey = '';
+let combo = 0;
+let multiplier = 1;
+let feverActive = false;
+let feverEnd = 0;
+let bgHue = 240;
+let targetBgHue = 240;
+
+let pulsePos = 0;       // 0..NUM_GATES (fraction along ring)
+let pulseState = 0;     // 0 or 1
+let pulseSpeed = BASE_SPEED;
+let trail = [];         // array of {pos, state} for rendering
+
+let gates = [];         // [{state: 0|1, locked: bool, lockHits: int}]
+let nextGateIdx = 0;
+
+let particles = [];
+
+// Shake
+let shakeX = 0, shakeY = 0, shakeIntensity = 0;
+
+// Slowmo
+let slowmoEnd = 0;
+
+// Fever flash
+let feverFlashAlpha = 0;
+
+// Double-beat stutter
+let doubleBeatCooldown = 0;
+let doubleBeatActive = false;
+
+// Score multiplier display
+let multiplierDisplayTimer = 0;
+
+let frameTime = 0;
+let lastTime = 0;
+let animFrame = null;
+
+// Share/banner
+let challengeScore = 0;
+
+// ============================================================
+// STORAGE
+// ============================================================
+function loadStorage() {
+  bestScore = parseInt(localStorage.getItem('pp_best') || '0');
+  dailyKey = today();
+  const stored = localStorage.getItem('pp_daily');
+  if (stored) {
+    const obj = JSON.parse(stored);
+    if (obj.date === dailyKey) dailyBest = obj.score;
+    else dailyBest = 0;
+  }
+}
+
+function saveStorage() {
+  if (score > bestScore) {
+    bestScore = score;
+    localStorage.setItem('pp_best', bestScore);
+  }
+  if (score > dailyBest) {
+    dailyBest = score;
+    localStorage.setItem('pp_daily', JSON.stringify({ date: dailyKey, score: dailyBest }));
+  }
+}
+
+// ============================================================
+// INIT / RESET
+// ============================================================
+function initGame() {
+  score = 0;
+  combo = 0;
+  multiplier = 1;
+  feverActive = false;
+  feverEnd = 0;
+  bgHue = 240;
+  targetBgHue = 240;
+  pulsePos = 0;
+  pulseState = Math.random() < 0.5 ? 0 : 1;
+  pulseSpeed = BASE_SPEED;
+  trail = [];
+  doubleBeatCooldown = 0;
+  doubleBeatActive = false;
+  shakeX = 0; shakeY = 0; shakeIntensity = 0;
+  slowmoEnd = 0;
+  feverFlashAlpha = 0;
+  multiplierDisplayTimer = 0;
+  particles = [];
+
+  gates = [];
+  for (let i = 0; i < NUM_GATES; i++) {
+    gates.push({ state: Math.random() < 0.5 ? 0 : 1, locked: false, lockHits: 0 });
+  }
+  // Ensure first gate matches pulse so player isn't instantly killed
+  gates[0].state = pulseState;
+
+  updateNextGate();
+  state = 'playing';
+}
+
+function updateNextGate() {
+  // The next gate is floor(pulsePos) + 1, wrapping
+  nextGateIdx = (Math.floor(pulsePos) + 1) % NUM_GATES;
+}
+
+function getMultiplier() {
+  if (combo >= 35) return 4;
+  if (combo >= 20) return 3;
+  if (combo >= 10) return 2;
+  return 1;
+}
+
+// ============================================================
+// PARTICLES
+// ============================================================
+function spawnParticles(x, y, hue, count, big) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = big ? (3 + Math.random() * 6) : (1.5 + Math.random() * 3);
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      hue: hue + (Math.random() - 0.5) * 40,
+      alpha: 1,
+      rot: Math.random() * Math.PI * 2,
+      rotV: (Math.random() - 0.5) * 0.3,
+      size: big ? (5 + Math.random() * 8) : (3 + Math.random() * 4),
+      life: 1,
+      decay: big ? 0.02 + Math.random() * 0.02 : 0.03 + Math.random() * 0.03,
+    });
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt * 60;
+    p.y += p.vy * dt * 60;
+    p.vy += 0.12 * dt * 60; // gravity
+    p.rot += p.rotV * dt * 60;
+    p.life -= p.decay * dt * 60;
+    p.alpha = Math.max(0, p.life);
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+}
+
+function drawParticles() {
+  for (const p of particles) {
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(p.rot);
+    ctx.globalAlpha = p.alpha;
+    ctx.fillStyle = hsl(p.hue, 90, 65);
+    ctx.beginPath();
+    const s = p.size;
+    ctx.moveTo(0, -s);
+    ctx.lineTo(s * 0.87, s * 0.5);
+    ctx.lineTo(-s * 0.87, s * 0.5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ============================================================
+// INPUT
+// ============================================================
+function handleTap() {
+  if (state === 'start') { initGame(); return; }
+  if (state === 'gameover') { initGame(); return; }
+  if (state === 'playing') {
+    flipNextGate();
+  }
+}
+
+function flipNextGate() {
+  const g = gates[nextGateIdx];
+  if (g.locked) {
+    // Visual feedback: flash red
+    g.lockedFlash = 0.6;
+    return;
+  }
+  g.state = g.state === 0 ? 1 : 0;
+}
+
+canvas.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  handleTap();
+});
+
+document.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') {
+    e.preventDefault();
+    handleTap();
+  }
+});
+
+// ============================================================
+// UPDATE
+// ============================================================
+function update(now) {
+  const rawDt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+
+  // Slowmo
+  const slowmoActive = now < slowmoEnd;
+  const dt = slowmoActive ? rawDt * 0.25 : rawDt;
+
+  // Fever check
+  if (feverActive && now >= feverEnd) {
+    feverActive = false;
+    targetBgHue = 240;
+  }
+  feverFlashAlpha = Math.max(0, feverFlashAlpha - rawDt * 2);
+
+  // Bg hue lerp
+  bgHue = lerp(bgHue, targetBgHue, rawDt * 2);
+
+  // Speed ramp
+  pulseSpeed = clamp(BASE_SPEED + score * 0.0004, BASE_SPEED, SPEED_CAP);
+
+  // Double-beat logic
+  if (doubleBeatCooldown > 0) doubleBeatCooldown -= rawDt;
+  let effectiveSpeed = pulseSpeed;
+  if (score >= 25 && doubleBeatActive) {
+    effectiveSpeed *= 2.0;
+  }
+
+  // Advance pulse
+  const advance = effectiveSpeed * dt * 60;
+  const prevPos = pulsePos;
+  pulsePos += advance;
+
+  // Record trail
+  trail.unshift({ pos: prevPos, state: pulseState });
+  if (trail.length > TRAIL_LEN) trail.pop();
+
+  // Gate arrival check
+  const prevFloor = Math.floor(prevPos);
+  const currFloor = Math.floor(pulsePos);
+  if (currFloor > prevFloor) {
+    const arrivedIdx = currFloor % NUM_GATES;
+    handleGateArrival(arrivedIdx, now);
+  }
+
+  // Wrap
+  if (pulsePos >= NUM_GATES) pulsePos -= NUM_GATES;
+  updateNextGate();
+
+  // Trigger double-beat
+  if (score >= 25 && doubleBeatCooldown <= 0 && Math.random() < 0.003 * dt * 60) {
+    doubleBeatActive = true;
+    doubleBeatCooldown = 3 + Math.random() * 4;
+    setTimeout(() => { doubleBeatActive = false; }, 350);
+  }
+
+  // Locked gates after 45
+  if (score >= 45 && Math.random() < 0.001 * dt * 60) {
+    const idx = Math.floor(Math.random() * NUM_GATES);
+    if (!gates[idx].locked) {
+      gates[idx].locked = true;
+      gates[idx].lockHits = 2;
+    }
+  }
+
+  // Shake decay
+  shakeIntensity *= Math.pow(SHAKE_DECAY, dt * 60);
+  shakeX = (Math.random() - 0.5) * 2 * shakeIntensity;
+  shakeY = (Math.random() - 0.5) * 2 * shakeIntensity;
+
+  // Multiplier display timer
+  if (multiplierDisplayTimer > 0) multiplierDisplayTimer -= rawDt;
+
+  // Update particles
+  updateParticles(rawDt);
+}
+
+function handleGateArrival(idx, now) {
+  const gate = gates[idx];
+
+  // Split pulse mode: score >= 70, just visual flavor — same one-tap mechanic, slightly random state flip
+  if (score >= 70 && Math.random() < 0.04) {
+    // Rapidly cycle gate state just before check (simulate split requirement)
+    // Already toggled by player — this is the "split" moment feel
+  }
+
+  if (gate.state === pulseState) {
+    // Correct!
+    combo++;
+    const newMult = getMultiplier();
+    if (newMult > multiplier) {
+      multiplier = newMult;
+      multiplierDisplayTimer = 1.5;
+      if (multiplier >= 2) shakeIntensity = 3;
+    }
+    multiplier = newMult;
+
+    const pts = feverActive ? 2 : 1;
+    score += pts * multiplier;
+
+    // Gate position
+    const gx = cx + Math.cos(gateAngle(idx)) * ringR;
+    const gy = cy + Math.sin(gateAngle(idx)) * ringR;
+    spawnParticles(gx, gy, STATE_HUES[pulseState], 8, false);
+
+    // Fever trigger
+    if (score % 10 === 0 && !feverActive) {
+      feverActive = true;
+      feverEnd = now + FEVER_DURATION;
+      feverFlashAlpha = 0.5;
+      targetBgHue = (bgHue + 60) % 360;
+    }
+
+    // Handle locked gate
+    if (gate.locked) {
+      gate.lockHits--;
+      if (gate.lockHits <= 0) gate.locked = false;
+    }
+
+    // Flip pulse state randomly for variety
+    if (Math.random() < 0.4) pulseState = pulseState === 0 ? 1 : 0;
+
+    // Randomize gate to new state
+    gate.state = Math.random() < 0.5 ? 0 : 1;
+
+  } else {
+    // Wrong! Game over
+    const gx = cx + Math.cos(gateAngle(idx)) * ringR;
+    const gy = cy + Math.sin(gateAngle(idx)) * ringR;
+    spawnParticles(gx, gy, STATE_HUES[pulseState], 20, true);
+    spawnParticles(cx, cy, 0, 8, false);
+    shakeIntensity = 18;
+    slowmoEnd = now + SLOWMO_DURATION;
+    setTimeout(() => {
+      state = 'gameover';
+      saveStorage();
+    }, SLOWMO_DURATION + 100);
+  }
+}
+
+// ============================================================
+// RENDER
+// ============================================================
+function render(now) {
+  ctx.save();
+  ctx.translate(shakeX, shakeY);
+
+  // Background
+  ctx.fillStyle = `hsl(${Math.round(bgHue)}, 35%, 6%)`;
+  ctx.fillRect(-10, -10, cw + 20, ch + 20);
+
+  if (feverFlashAlpha > 0) {
+    ctx.save();
+    ctx.globalAlpha = feverFlashAlpha;
+    ctx.fillStyle = hsl(targetBgHue, 80, 60);
+    ctx.fillRect(-10, -10, cw + 20, ch + 20);
+    ctx.restore();
+  }
+
+  if (state === 'start') {
+    renderStart(now);
+  } else if (state === 'playing' || state === 'gameover') {
+    renderGame(now);
+    if (state === 'gameover') renderGameOver();
+  }
+
+  ctx.restore();
+}
+
+function renderStart(now) {
+  // Title
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  const pulse = Math.sin(now * 0.002) * 0.15 + 1;
+  ctx.save();
+  ctx.translate(cx, cy * 0.55);
+  ctx.scale(pulse, pulse);
+  ctx.font = `bold ${Math.round(cw * 0.13)}px 'Segoe UI', system-ui, sans-serif`;
+  const grad = ctx.createLinearGradient(-80, 0, 80, 0);
+  grad.addColorStop(0, hsl(30, 100, 65));
+  grad.addColorStop(0.5, hsl(280, 100, 75));
+  grad.addColorStop(1, hsl(200, 100, 65));
+  ctx.fillStyle = grad;
+  ctx.shadowColor = hsl(200, 100, 70);
+  ctx.shadowBlur = 18;
+  ctx.fillText('PRISM', 0, 0);
+  ctx.restore();
+
+  ctx.font = `bold ${Math.round(cw * 0.13)}px 'Segoe UI', system-ui, sans-serif`;
+  const grad2 = ctx.createLinearGradient(-80, 0, 80, 0);
+  grad2.addColorStop(0, hsl(200, 100, 65));
+  grad2.addColorStop(1, hsl(30, 100, 65));
+  ctx.fillStyle = grad2;
+  ctx.shadowColor = hsl(30, 100, 65);
+  ctx.shadowBlur = 18;
+  ctx.fillText('PULSE', cx, cy * 0.55 + Math.round(cw * 0.15));
+
+  ctx.shadowBlur = 0;
+
+  // Subtitle
+  ctx.font = `${Math.round(cw * 0.038)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(240, 30, 70);
+  ctx.fillText('Tap to flip the next gate', cx, cy * 0.55 + Math.round(cw * 0.28));
+
+  // Best score display
+  if (bestScore > 0) {
+    ctx.font = `${Math.round(cw * 0.04)}px 'Segoe UI', system-ui, sans-serif`;
+    ctx.fillStyle = hsl(50, 80, 70);
+    ctx.fillText(`Best: ${bestScore}`, cx, cy * 0.55 + Math.round(cw * 0.36));
+  }
+
+  // Tap to start
+  const tapAlpha = Math.sin(now * 0.003) * 0.4 + 0.6;
+  ctx.globalAlpha = tapAlpha;
+  ctx.font = `bold ${Math.round(cw * 0.055)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(280, 90, 80);
+  ctx.shadowColor = hsl(280, 100, 70);
+  ctx.shadowBlur = 12;
+  ctx.fillText('TAP TO START', cx, ch * 0.82);
+  ctx.globalAlpha = 1;
+  ctx.shadowBlur = 0;
+
+  // Demo ring
+  renderRingDecor(now);
+
+  ctx.restore();
+}
+
+function renderRingDecor(now) {
+  ctx.save();
+  ctx.globalAlpha = 0.35;
+  ctx.strokeStyle = hsl(240, 40, 50);
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+  ctx.stroke();
+
+  for (let i = 0; i < NUM_GATES; i++) {
+    const a = gateAngle(i) + (now * 0.0004);
+    const gx = cx + Math.cos(a) * ringR;
+    const gy = cy + Math.sin(a) * ringR;
+    const h = STATE_HUES[i % 2];
+    ctx.fillStyle = hsl(h, 70, 55);
+    ctx.beginPath();
+    ctx.arc(gx, gy, GATE_R * 0.7, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function renderGame(now) {
+  // Ring
+  ctx.save();
+  ctx.strokeStyle = hsl(Math.round(bgHue), 25, 28);
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, ringR, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Gates
+  for (let i = 0; i < NUM_GATES; i++) {
+    const gate = gates[i];
+    const a = gateAngle(i);
+    const gx = cx + Math.cos(a) * ringR;
+    const gy = cy + Math.sin(a) * ringR;
+    const isNext = i === nextGateIdx;
+    const h = STATE_HUES[gate.state];
+
+    // Highlight ring around next gate
+    if (isNext) {
+      ctx.save();
+      const glow = ctx.createRadialGradient(gx, gy, GATE_R, gx, gy, GATE_R * 2.5);
+      glow.addColorStop(0, hsl(h, 100, 70, 0.5));
+      glow.addColorStop(1, hsl(h, 100, 70, 0));
+      ctx.fillStyle = glow;
+      ctx.beginPath();
+      ctx.arc(gx, gy, GATE_R * 2.5, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Dashed outer ring
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = hsl(h, 100, 75, 0.9);
+      ctx.lineWidth = 2;
+      const pulse2 = Math.sin(now * 0.008) * 2 + GATE_R + 5;
+      ctx.beginPath();
+      ctx.arc(gx, gy, pulse2, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // Locked indicator
+    if (gate.locked) {
+      ctx.save();
+      ctx.strokeStyle = hsl(0, 80, 55, 0.8 + (gate.lockedFlash || 0));
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(gx, gy, GATE_R + 4, 0, Math.PI * 2);
+      ctx.stroke();
+      if (gate.lockedFlash) gate.lockedFlash = Math.max(0, gate.lockedFlash - 0.05);
+      ctx.restore();
+    }
+
+    // Gate body
+    ctx.save();
+    const bodyGrad = ctx.createRadialGradient(gx - 2, gy - 2, 1, gx, gy, GATE_R);
+    bodyGrad.addColorStop(0, hsl(h, 90, 80));
+    bodyGrad.addColorStop(1, hsl(h, 80, 40));
+    ctx.fillStyle = bodyGrad;
+    ctx.strokeStyle = hsl(h, 95, 85);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(gx, gy, GATE_R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Lock icon
+    if (gate.locked) {
+      ctx.fillStyle = hsl(0, 0, 90, 0.9);
+      ctx.font = `bold ${Math.round(GATE_R * 0.9)}px sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('🔒', gx, gy);
+    }
+
+    ctx.restore();
+  }
+
+  // Trail
+  for (let t = 0; t < trail.length; t++) {
+    const tr = trail[t];
+    const frac = tr.pos % NUM_GATES;
+    const a = (frac / NUM_GATES) * Math.PI * 2 - Math.PI / 2;
+    const tx = cx + Math.cos(a) * ringR;
+    const ty = cy + Math.sin(a) * ringR;
+    const alpha = (1 - t / TRAIL_LEN) * 0.5;
+    const r = PULSE_R * (1 - t / TRAIL_LEN * 0.6);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = hsl(STATE_HUES[tr.state], 90, 70);
+    ctx.beginPath();
+    ctx.arc(tx, ty, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Pulse
+  const pulseAngle = (pulsePos / NUM_GATES) * Math.PI * 2 - Math.PI / 2;
+  const px2 = cx + Math.cos(pulseAngle) * ringR;
+  const py2 = cy + Math.sin(pulseAngle) * ringR;
+  const ph = STATE_HUES[pulseState];
+
+  ctx.save();
+  // Glow
+  const pGlow = ctx.createRadialGradient(px2, py2, 0, px2, py2, PULSE_R * 3);
+  pGlow.addColorStop(0, hsl(ph, 100, 80, 1));
+  pGlow.addColorStop(0.5, hsl(ph, 100, 65, 0.5));
+  pGlow.addColorStop(1, hsl(ph, 100, 65, 0));
+  ctx.fillStyle = pGlow;
+  ctx.beginPath();
+  ctx.arc(px2, py2, PULSE_R * 3, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = hsl(ph, 100, 90);
+  ctx.strokeStyle = hsl(ph, 100, 60);
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(px2, py2, PULSE_R, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.restore(); // restore from ring section save
+
+  // Particles
+  drawParticles();
+
+  // HUD
+  renderHUD(now);
+}
+
+function renderHUD(now) {
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  // Score
+  ctx.font = `bold ${Math.round(cw * 0.11)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(50, 90, 80);
+  ctx.shadowColor = hsl(50, 100, 60);
+  ctx.shadowBlur = 10;
+  ctx.fillText(score, cx, ch * 0.14);
+  ctx.shadowBlur = 0;
+
+  // Combo
+  if (combo >= 5) {
+    ctx.font = `${Math.round(cw * 0.038)}px 'Segoe UI', system-ui, sans-serif`;
+    ctx.fillStyle = hsl(130, 80, 70);
+    ctx.fillText(`${combo} combo`, cx, ch * 0.19);
+  }
+
+  // Multiplier
+  if (multiplier > 1 || multiplierDisplayTimer > 0) {
+    const alpha = multiplierDisplayTimer > 0 ? Math.min(1, multiplierDisplayTimer) : 0.7;
+    ctx.globalAlpha = alpha;
+    ctx.font = `bold ${Math.round(cw * 0.06)}px 'Segoe UI', system-ui, sans-serif`;
+    ctx.fillStyle = hsl(50, 100, 75);
+    ctx.shadowColor = hsl(50, 100, 60);
+    ctx.shadowBlur = 8;
+    ctx.fillText(`×${multiplier}`, cx, ch * 0.245);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+
+  // Fever
+  if (feverActive) {
+    const feverAlpha = Math.sin(now * 0.01) * 0.3 + 0.7;
+    ctx.globalAlpha = feverAlpha;
+    ctx.font = `bold ${Math.round(cw * 0.05)}px 'Segoe UI', system-ui, sans-serif`;
+    ctx.fillStyle = hsl(targetBgHue, 100, 75);
+    ctx.shadowColor = hsl(targetBgHue, 100, 65);
+    ctx.shadowBlur = 12;
+    ctx.fillText('✦ FEVER ✦', cx, ch * 0.06);
+    ctx.shadowBlur = 0;
+    ctx.globalAlpha = 1;
+  }
+
+  // Best (top right)
+  ctx.textAlign = 'right';
+  ctx.font = `${Math.round(cw * 0.032)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(240, 25, 65);
+  ctx.fillText(`Best ${bestScore}`, cw - 14, 24);
+
+  ctx.restore();
+}
+
+function renderGameOver() {
+  // Semi-transparent overlay
+  ctx.save();
+  ctx.fillStyle = 'rgba(5, 5, 20, 0.82)';
+  ctx.fillRect(0, 0, cw, ch);
+
+  ctx.textAlign = 'center';
+
+  // GAME OVER title
+  ctx.font = `bold ${Math.round(cw * 0.1)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(0, 80, 65);
+  ctx.shadowColor = hsl(0, 100, 50);
+  ctx.shadowBlur = 16;
+  ctx.fillText('GAME OVER', cx, ch * 0.3);
+  ctx.shadowBlur = 0;
+
+  // Score
+  ctx.font = `bold ${Math.round(cw * 0.16)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(50, 95, 80);
+  ctx.shadowColor = hsl(50, 100, 60);
+  ctx.shadowBlur = 12;
+  ctx.fillText(score, cx, ch * 0.44);
+  ctx.shadowBlur = 0;
+
+  ctx.font = `${Math.round(cw * 0.038)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(240, 30, 65);
+  ctx.fillText('SCORE', cx, ch * 0.49);
+
+  // Best
+  ctx.font = `${Math.round(cw * 0.038)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(50, 70, 70);
+  ctx.fillText(`Best: ${bestScore}`, cx, ch * 0.54);
+
+  // Daily best
+  ctx.font = `${Math.round(cw * 0.034)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(120, 60, 65);
+  ctx.fillText(`Daily Best: ${dailyBest}`, cx, ch * 0.59);
+
+  // Tap to retry
+  ctx.font = `bold ${Math.round(cw * 0.055)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(280, 85, 80);
+  ctx.shadowColor = hsl(280, 100, 70);
+  ctx.shadowBlur = 12;
+  ctx.fillText('TAP TO RETRY', cx, ch * 0.7);
+  ctx.shadowBlur = 0;
+
+  // Share button label
+  ctx.font = `${Math.round(cw * 0.038)}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.fillStyle = hsl(200, 70, 70, 0.8);
+  ctx.fillText('[ SHARE ] below', cx, ch * 0.76);
+
+  ctx.restore();
+}
+
+// ============================================================
+// SHARE
+// ============================================================
+function doShare() {
+  const txt = `I scored ${score} in Prism Pulse. Can you beat me?`;
+  const url = `${SHARE_URL_BASE}?ref=share&score=${score}`;
+  if (navigator.share) {
+    navigator.share({ title: 'Prism Pulse', text: txt, url }).catch(() => {});
+  } else {
+    copyToClipboard(`${txt}\n${url}`);
+  }
+}
+
+function copyToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(() => showToast('Copied!')).catch(() => {});
+  } else {
+    const el = document.createElement('textarea');
+    el.value = text;
+    document.body.appendChild(el);
+    el.select();
+    document.execCommand('copy');
+    document.body.removeChild(el);
+    showToast('Copied!');
+  }
+}
+
+function showToast(msg) {
+  const t = document.createElement('div');
+  t.textContent = msg;
+  t.style.cssText = 'position:fixed;bottom:60px;left:50%;transform:translateX(-50%);background:#333;color:#fff;padding:8px 20px;border-radius:20px;font-size:14px;z-index:999;pointer-events:none;';
+  document.body.appendChild(t);
+  setTimeout(() => t.remove(), 2000);
+}
+
+// Share button overlay (positioned outside canvas, below it)
+const shareBtn = document.createElement('button');
+shareBtn.textContent = '🔗 Share Score';
+shareBtn.style.cssText = `
+  display: none;
+  position: fixed;
+  bottom: 20px;
+  left: 50%;
+  transform: translateX(-50%);
+  background: linear-gradient(135deg, hsl(200,80%,45%), hsl(280,80%,55%));
+  color: #fff;
+  border: none;
+  border-radius: 24px;
+  padding: 10px 28px;
+  font-size: 15px;
+  font-weight: bold;
+  cursor: pointer;
+  z-index: 200;
+  box-shadow: 0 3px 16px rgba(100,100,255,0.4);
+`;
+shareBtn.addEventListener('click', e => { e.stopPropagation(); doShare(); });
+document.body.appendChild(shareBtn);
+
+// ============================================================
+// CHALLENGE BANNER
+// ============================================================
+(function checkChallenge() {
+  const params = new URLSearchParams(window.location.search);
+  const s = parseInt(params.get('score') || '0');
+  if (s > 0) {
+    challengeScore = s;
+    const banner = document.getElementById('beat-banner');
+    banner.textContent = `Beat ${s} — Play now!`;
+    banner.style.display = 'block';
+    setTimeout(() => { banner.style.display = 'none'; }, 5000);
+  }
+})();
+
+// ============================================================
+// GAME LOOP
+// ============================================================
+function loop(now) {
+  if (state === 'playing') {
+    update(now);
+  }
+  render(now);
+
+  // Show/hide share button
+  if (state === 'gameover') {
+    shareBtn.style.display = 'block';
+  } else {
+    shareBtn.style.display = 'none';
+  }
+
+  animFrame = requestAnimationFrame(loop);
+}
+
+// ============================================================
+// BOOTSTRAP
+// ============================================================
+loadStorage();
+lastTime = performance.now();
+animFrame = requestAnimationFrame(loop);
+</script>
+</body>
+</html>
